@@ -35,10 +35,6 @@ WINEDLLOVERRIDES="dinput8=n,b" %command%
 
 If you use a chainloader such as LazyLoader, place the DLL in its `dllMods` folder and add it to the chainload list (for example, `dll=overlay.dll` under `[CHAINLOAD]` in `lazyLoad.ini`).
 
-### Compatibility with other mods
-
-Only one DLL can be named `dinput8.dll`. If you use another mod that also installs a `dinput8.dll` proxy (for example Mod Engine 2), use that mod's chainloading mechanism or load DS3ConnectionInfo through a different proxy name with a custom loader.
-
 ## Building
 
 Requires CMake 3.20+ and a 64-bit Windows C++ toolchain (Visual Studio 2022 with the Desktop C++ workload, or MinGW-w64).
