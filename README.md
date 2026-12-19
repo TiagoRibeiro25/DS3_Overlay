@@ -2,6 +2,8 @@
 
 An in-game overlay for Dark Souls III that shows the players in your current online session.
 
+<img src="/images/screenshot.png" width="400" alt="Overlay"/>
+
 The mod is a `dinput8.dll` proxy. It loads with the game, hooks the Direct3D 11 swap chain, and draws a small overlay with Direct2D. Steam data comes from the game's own Steamworks interfaces, so there is no second process, no .NET runtime, and no external SDK to install.
 
 ## Features
