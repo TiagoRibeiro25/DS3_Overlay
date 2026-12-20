@@ -1,4 +1,4 @@
-# DS3ConnectionInfo
+# DS3 Overlay
 
 An in-game overlay for Dark Souls III that shows the players in your current online session.
 
