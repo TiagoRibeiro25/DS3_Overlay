@@ -15,21 +15,30 @@ std::wstring g_logPath;
 void LogInit(HMODULE module)
 {
     wchar_t path[MAX_PATH] = {};
+    std::wstring fullPath;
     if (GetModuleFileNameW(module, path, MAX_PATH) == 0)
     {
-        g_logPath = L"DS3ConnectionInfo.log";
-        return;
+        fullPath = L"DS3ConnectionInfo.log";
+    }
+    else
+    {
+        fullPath = path;
+        const size_t slash = fullPath.find_last_of(L"\\/");
+        if (slash != std::wstring::npos)
+            fullPath.resize(slash + 1);
+        else
+            fullPath.clear();
+
+        fullPath += L"DS3ConnectionInfo.log";
     }
 
-    std::wstring fullPath(path);
-    const size_t slash = fullPath.find_last_of(L"\\/");
-    if (slash != std::wstring::npos)
-        fullPath.resize(slash + 1);
-    else
-        fullPath.clear();
-
-    fullPath += L"DS3ConnectionInfo.log";
+    std::lock_guard<std::mutex> lock(g_logMutex);
     g_logPath = std::move(fullPath);
+
+    // Start each DLL run with a fresh log instead of appending to old sessions.
+    FILE* file = _wfopen(g_logPath.c_str(), L"w");
+    if (file)
+        fclose(file);
 }
 
 void Log(const char* format, ...)

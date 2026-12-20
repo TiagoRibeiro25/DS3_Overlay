@@ -14,7 +14,7 @@ The mod is a `dinput8.dll` proxy. It loads with the game, hooks the Direct3D 11 
 - Press `F9` to move the overlay between the four corners
 - Press `F10` to show or hide the overlay
 - Works on Windows and under Proton, because the mod runs inside the game process
-- Writes `DS3ConnectionInfo.log` next to the DLL for troubleshooting
+- Writes `DS3ConnectionInfo.log` next to the DLL for troubleshooting; clears it when the mod starts and records each player's Steam name, character name, ping, and Steam ID once when they first appear in the session
 
 ## Installation
 

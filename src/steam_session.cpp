@@ -934,17 +934,80 @@ bool SameSnapshot(const SessionSnapshot& left, const SessionSnapshot& right)
     return true;
 }
 
+std::string WideToUtf8(const std::wstring& text)
+{
+    if (text.empty())
+        return {};
+
+    const int inputLength = static_cast<int>(text.size());
+    const int outputLength = WideCharToMultiByte(
+        CP_UTF8, 0, text.data(), inputLength, nullptr, 0, nullptr, nullptr);
+    if (outputLength <= 0)
+        return "?";
+
+    std::string result(static_cast<size_t>(outputLength), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, text.data(), inputLength,
+                            result.data(), outputLength, nullptr, nullptr) <= 0)
+    {
+        return "?";
+    }
+    return result;
+}
+
+void LogPlayer(const PlayerInfo& player)
+{
+    const std::string steamName = WideToUtf8(player.name);
+    const std::string characterName =
+        player.characterName.empty() ? "(not available)"
+                                     : WideToUtf8(player.characterName);
+    char pingText[32] = {};
+    if (player.pingMs < 0)
+        snprintf(pingText, sizeof(pingText), "--");
+    else
+        snprintf(pingText, sizeof(pingText), "%d ms", player.pingMs);
+
+    Log("Player: steam=\"%s\" character=\"%s\" ping=%s steamId=%llu%s",
+        steamName.empty() ? "Unknown" : steamName.c_str(),
+        characterName.c_str(), pingText,
+        static_cast<unsigned long long>(player.steamId),
+        player.relay ? " [relay]" : "");
+}
+
 void PublishSnapshot(SessionSnapshot snapshot)
 {
     auto next = std::make_shared<SessionSnapshot>(std::move(snapshot));
+    SessionSnapshotPtr previous;
 
-    std::lock_guard<std::mutex> lock(g_snapshotMutex);
-    if (g_snapshot && SameSnapshot(*g_snapshot, *next))
-        return;
+    {
+        std::lock_guard<std::mutex> lock(g_snapshotMutex);
+        if (g_snapshot && SameSnapshot(*g_snapshot, *next))
+            return;
 
-    g_snapshot = std::move(next);
-    ++g_snapshotGeneration;
-    g_publishedGeneration.store(g_snapshotGeneration, std::memory_order_release);
+        previous = g_snapshot;
+        g_snapshot = next;
+        ++g_snapshotGeneration;
+        g_publishedGeneration.store(g_snapshotGeneration,
+                                    std::memory_order_release);
+    }
+
+    for (const PlayerInfo& player : next->players)
+    {
+        const PlayerInfo* oldPlayer = nullptr;
+        if (previous)
+        {
+            for (const PlayerInfo& candidate : previous->players)
+            {
+                if (candidate.steamId == player.steamId)
+                {
+                    oldPlayer = &candidate;
+                    break;
+                }
+            }
+        }
+
+        if (!oldPlayer)
+            LogPlayer(player);
+    }
 }
 
 void MonitorLoop()
