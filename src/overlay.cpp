@@ -1,17 +1,30 @@
 #include "overlay.h"
 
 #include "log.h"
-#include "steam_session.h"
 
-#include <d3d11.h>
 #include <d2d1helper.h>
+#include <d3d11.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cwchar>
+#include <string>
 
 namespace
 {
+constexpr float kMargin = 14.0f;
+constexpr float kPadding = 10.0f;
+constexpr float kRowHeight = 18.0f;
+constexpr float kGap = 6.0f;
+constexpr float kStatusFontSize = 13.0f;
+constexpr float kRowFontSize = 12.0f;
+constexpr float kRowMetaFontSize = 11.0f;
+constexpr float kFooterFontSize = 10.0f;
+constexpr float kPanelWidth = 320.0f;
+constexpr float kMetaWidth = 155.0f;
+constexpr float kMetaGap = 6.0f;
+constexpr float kLineHeight = 1.35f;
+constexpr float kCornerRadius = 7.0f;
+
 template <typename T>
 void SafeRelease(T*& pointer)
 {
@@ -57,19 +70,26 @@ Overlay::Position Overlay::CurrentPosition() const
     return static_cast<Position>(position_.load(std::memory_order_relaxed));
 }
 
-void Overlay::OnPresent(IDXGISwapChain* swapChain)
+void Overlay::OnPresent(IDXGISwapChain* swapChain,
+                        const DXGI_SWAP_CHAIN_DESC* providedDescription)
 {
     if (!IsVisible() || !swapChain)
         return;
 
+    DXGI_SWAP_CHAIN_DESC localDescription = {};
+    const DXGI_SWAP_CHAIN_DESC* description = providedDescription;
+    if (!description)
+    {
+        if (FAILED(swapChain->GetDesc(&localDescription)))
+            return;
+        description = &localDescription;
+    }
+
     if (!renderTarget_ && !Initialize(swapChain))
         return;
 
-    DXGI_SWAP_CHAIN_DESC description = {};
-    if (FAILED(swapChain->GetDesc(&description)))
-        return;
-
-    if (description.BufferDesc.Width != width_ || description.BufferDesc.Height != height_)
+    if (description->BufferDesc.Width != width_ ||
+        description->BufferDesc.Height != height_)
     {
         ReleaseDeviceResources();
         if (!CreateDeviceResources(swapChain))
@@ -127,16 +147,25 @@ bool Overlay::CreateTextFormats(float scale)
         return true;
     };
 
-    if (!create(13.0f * scale, DWRITE_FONT_WEIGHT_NORMAL,
+    if (!create(kStatusFontSize * scale, DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING, &statusFormat_) ||
-        !create(12.0f * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        !create(kRowFontSize * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING, &rowFormat_) ||
-        !create(11.0f * scale, DWRITE_FONT_WEIGHT_NORMAL,
+        !create(kRowMetaFontSize * scale, DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, &rowMetaFormat_) ||
-        !create(10.0f * scale, DWRITE_FONT_WEIGHT_NORMAL,
+        !create(kFooterFontSize * scale, DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING, &footerFormat_))
     {
         Log("Failed to create DirectWrite text formats");
+        ReleaseTextFormats();
+        return false;
+    }
+
+    if (FAILED(dwriteFactory_->CreateEllipsisTrimmingSign(rowFormat_, &rowEllipsis_)) ||
+        FAILED(dwriteFactory_->CreateEllipsisTrimmingSign(rowMetaFormat_, &rowMetaEllipsis_)) ||
+        !rowEllipsis_ || !rowMetaEllipsis_)
+    {
+        Log("Failed to create ellipsis trimming signs");
         ReleaseTextFormats();
         return false;
     }
@@ -147,11 +176,46 @@ bool Overlay::CreateTextFormats(float scale)
 
 void Overlay::ReleaseTextFormats()
 {
+    ReleaseLayouts();
+    SafeRelease(rowEllipsis_);
+    SafeRelease(rowMetaEllipsis_);
     SafeRelease(statusFormat_);
     SafeRelease(rowFormat_);
     SafeRelease(rowMetaFormat_);
     SafeRelease(footerFormat_);
     fontScale_ = 0.0f;
+}
+
+bool Overlay::CreateBrushes(ID2D1RenderTarget* target, PanelBrushes& brushes)
+{
+    if (!target)
+        return false;
+
+    target->CreateSolidColorBrush(Color(0.035f, 0.040f, 0.050f, 0.86f), &brushes.panel);
+    target->CreateSolidColorBrush(Color(1.0f, 1.0f, 1.0f, 0.14f), &brushes.border);
+    target->CreateSolidColorBrush(Color(0.95f, 0.95f, 0.96f, 1.0f), &brushes.text);
+    target->CreateSolidColorBrush(Color(0.62f, 0.64f, 0.68f, 1.0f), &brushes.muted);
+    target->CreateSolidColorBrush(Color(0.48f, 0.86f, 0.58f, 1.0f), &brushes.accent);
+    target->CreateSolidColorBrush(Color(1.0f, 0.70f, 0.30f, 1.0f), &brushes.relay);
+
+    if (!brushes.panel || !brushes.border || !brushes.text ||
+        !brushes.muted || !brushes.accent || !brushes.relay)
+    {
+        ReleaseBrushes(brushes);
+        return false;
+    }
+
+    return true;
+}
+
+void Overlay::ReleaseBrushes(PanelBrushes& brushes)
+{
+    SafeRelease(brushes.panel);
+    SafeRelease(brushes.border);
+    SafeRelease(brushes.text);
+    SafeRelease(brushes.muted);
+    SafeRelease(brushes.accent);
+    SafeRelease(brushes.relay);
 }
 
 bool Overlay::CreateDeviceResources(IDXGISwapChain* swapChain)
@@ -199,48 +263,323 @@ bool Overlay::CreateDeviceResources(IDXGISwapChain* swapChain)
     width_ = surfaceDescription.Width;
     height_ = surfaceDescription.Height;
 
-    renderTarget_->CreateSolidColorBrush(Color(0.035f, 0.040f, 0.050f, 0.86f), &panelBrush_);
-    renderTarget_->CreateSolidColorBrush(Color(1.0f, 1.0f, 1.0f, 0.14f), &borderBrush_);
-    renderTarget_->CreateSolidColorBrush(Color(0.95f, 0.95f, 0.96f, 1.0f), &textBrush_);
-    renderTarget_->CreateSolidColorBrush(Color(0.62f, 0.64f, 0.68f, 1.0f), &mutedBrush_);
-    renderTarget_->CreateSolidColorBrush(Color(0.48f, 0.86f, 0.58f, 1.0f), &accentBrush_);
-    renderTarget_->CreateSolidColorBrush(Color(1.0f, 0.70f, 0.30f, 1.0f), &relayBrush_);
-
-    if (!panelBrush_ || !borderBrush_ || !textBrush_ ||
-        !mutedBrush_ || !accentBrush_ || !relayBrush_)
+    if (!CreateBrushes(renderTarget_, brushes_))
     {
         Log("Failed to create overlay brushes");
         ReleaseDeviceResources();
         return false;
     }
 
+    panelCacheUnavailable_ = false;
     return true;
 }
 
 void Overlay::ReleaseDeviceResources()
 {
-    SafeRelease(panelBrush_);
-    SafeRelease(borderBrush_);
-    SafeRelease(textBrush_);
-    SafeRelease(mutedBrush_);
-    SafeRelease(accentBrush_);
-    SafeRelease(relayBrush_);
+    ReleasePanelCache();
+    ReleaseBrushes(brushes_);
     SafeRelease(renderTarget_);
     width_ = 0;
     height_ = 0;
 }
 
+void Overlay::ReleasePanelCache()
+{
+    ReleaseBrushes(panelBrushes_);
+    SafeRelease(panelBitmap_);
+    SafeRelease(panelRenderTarget_);
+    panelSnapshot_.reset();
+    panelScale_ = 0.0f;
+    panelWidth_ = 0.0f;
+    panelHeight_ = 0.0f;
+}
+
+bool Overlay::CreateLayout(const std::wstring& text, IDWriteTextFormat* format,
+                           float width, float height,
+                           IDWriteInlineObject* ellipsis,
+                           IDWriteTextLayout** layout)
+{
+    if (layout)
+        *layout = nullptr;
+    if (!layout || !format || !dwriteFactory_)
+        return false;
+
+    IDWriteTextLayout* created = nullptr;
+    const HRESULT result = dwriteFactory_->CreateTextLayout(
+        text.c_str(), static_cast<UINT32>(text.size()), format,
+        width, height, &created);
+    if (FAILED(result) || !created)
+        return false;
+
+    if (ellipsis)
+    {
+        DWRITE_TRIMMING trimming = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        created->SetTrimming(&trimming, ellipsis);
+    }
+
+    *layout = created;
+    return true;
+}
+
+void Overlay::ReleaseLayouts()
+{
+    SafeRelease(statusLayout_);
+    SafeRelease(footerLayout_);
+    for (RowLayout& row : rowLayouts_)
+    {
+        SafeRelease(row.name);
+        SafeRelease(row.meta);
+    }
+    rowLayouts_.clear();
+    layoutSnapshot_.reset();
+    layoutScale_ = 0.0f;
+}
+
+bool Overlay::EnsureLayouts(const SessionSnapshotPtr& snapshot, float scale)
+{
+    if (!snapshot || !dwriteFactory_ || !statusFormat_ || !rowFormat_ ||
+        !rowMetaFormat_ || !footerFormat_)
+    {
+        return false;
+    }
+
+    if (layoutSnapshot_.get() == snapshot.get() &&
+        statusLayout_ && footerLayout_ &&
+        rowLayouts_.size() == snapshot->players.size() &&
+        std::fabs(layoutScale_ - scale) <= 0.001f)
+    {
+        return true;
+    }
+
+    ReleaseLayouts();
+
+    const float padding = kPadding * scale;
+    const float rowHeight = kRowHeight * scale;
+    const float statusLine = kStatusFontSize * scale * kLineHeight;
+    const float footerLine = kFooterFontSize * scale * kLineHeight;
+    const float contentWidth = kPanelWidth * scale - 2.0f * padding;
+    const float metaWidth = kMetaWidth * scale;
+    const float nameWidth = contentWidth - metaWidth - kMetaGap * scale;
+
+    std::wstring status;
+    if (!snapshot->steamReady)
+        status = L"Waiting for Steam...";
+    else if (snapshot->players.empty())
+        status = L"No players in session";
+    else
+        status = L"Players in session: " +
+                 std::to_wstring(
+                     static_cast<unsigned long long>(snapshot->players.size()));
+
+    if (!CreateLayout(status, statusFormat_, contentWidth, statusLine,
+                      nullptr, &statusLayout_) ||
+        !CreateLayout(L"F9 move   F10 toggle", footerFormat_,
+                      contentWidth, footerLine, nullptr, &footerLayout_))
+    {
+        ReleaseLayouts();
+        return false;
+    }
+
+    rowLayouts_.reserve(snapshot->players.size());
+    for (const PlayerInfo& player : snapshot->players)
+    {
+        RowLayout row;
+        row.relay = player.relay;
+
+        if (!CreateLayout(player.name, rowFormat_, nameWidth, rowHeight,
+                          rowEllipsis_, &row.name))
+        {
+            ReleaseLayouts();
+            return false;
+        }
+
+        std::wstring meta = std::to_wstring(
+            static_cast<unsigned long long>(player.steamId));
+        if (player.relay)
+            meta += L" [relay]";
+
+        if (!CreateLayout(meta, rowMetaFormat_, metaWidth, rowHeight,
+                          rowMetaEllipsis_, &row.meta))
+        {
+            SafeRelease(row.name);
+            ReleaseLayouts();
+            return false;
+        }
+
+        rowLayouts_.push_back(row);
+    }
+
+    layoutSnapshot_ = snapshot;
+    layoutScale_ = scale;
+    return true;
+}
+
+bool Overlay::EnsurePanelCache(const SessionSnapshotPtr& snapshot, float scale,
+                               float panelWidth, float panelHeight)
+{
+    if (!renderTarget_ || !snapshot || panelWidth <= 0.0f || panelHeight <= 0.0f)
+        return false;
+
+    if (panelBitmap_ && panelRenderTarget_ &&
+        panelSnapshot_.get() == snapshot.get() &&
+        std::fabs(panelScale_ - scale) <= 0.001f &&
+        std::fabs(panelWidth_ - panelWidth) <= 0.5f &&
+        std::fabs(panelHeight_ - panelHeight) <= 0.5f)
+    {
+        return true;
+    }
+
+    if (panelCacheUnavailable_)
+        return false;
+
+    ReleasePanelCache();
+
+    auto disableCache = [this](const char* message, HRESULT result) {
+        if (!loggedPanelCacheFailure_)
+        {
+            Log("%s: 0x%08lX", message, static_cast<unsigned long>(result));
+            loggedPanelCacheFailure_ = true;
+        }
+        panelCacheUnavailable_ = true;
+        ReleasePanelCache();
+        return false;
+    };
+
+    D2D1_PIXEL_FORMAT format = renderTarget_->GetPixelFormat();
+    format.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    const D2D1_SIZE_F desiredSize = D2D1::SizeF(panelWidth, panelHeight);
+    HRESULT result = renderTarget_->CreateCompatibleRenderTarget(
+        &desiredSize, nullptr, &format,
+        D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
+        &panelRenderTarget_);
+    if (FAILED(result) || !panelRenderTarget_)
+        return disableCache("CreateCompatibleRenderTarget failed", result);
+
+    panelRenderTarget_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    panelRenderTarget_->SetDpi(96.0f, 96.0f);
+
+    if (!CreateBrushes(panelRenderTarget_, panelBrushes_))
+        return disableCache("Failed to create cached overlay brushes", E_FAIL);
+
+    panelRenderTarget_->BeginDraw();
+    panelRenderTarget_->SetTransform(D2D1::Matrix3x2F::Identity());
+    panelRenderTarget_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    DrawPanelContent(panelRenderTarget_, panelBrushes_, *snapshot, scale,
+                     0.0f, 0.0f, panelWidth, panelHeight);
+
+    result = panelRenderTarget_->EndDraw();
+    if (result == D2DERR_RECREATE_TARGET)
+    {
+        ReleasePanelCache();
+        return false;
+    }
+    if (FAILED(result))
+        return disableCache("Cached overlay EndDraw failed", result);
+
+    result = panelRenderTarget_->GetBitmap(&panelBitmap_);
+    if (FAILED(result) || !panelBitmap_)
+        return disableCache("GetBitmap for cached overlay failed", result);
+
+    panelSnapshot_ = snapshot;
+    panelScale_ = scale;
+    panelWidth_ = panelWidth;
+    panelHeight_ = panelHeight;
+    return true;
+}
+
+void Overlay::DrawPanelContent(ID2D1RenderTarget* target,
+                               const PanelBrushes& brushes,
+                               const SessionSnapshot& snapshot, float scale,
+                               float left, float top,
+                               float panelWidth, float panelHeight)
+{
+    if (!target)
+        return;
+
+    const float padding = kPadding * scale;
+    const float rowHeight = kRowHeight * scale;
+    const float gap = kGap * scale;
+    const float statusLine = kStatusFontSize * scale * kLineHeight;
+    const float footerLine = kFooterFontSize * scale * kLineHeight;
+    const float right = left + panelWidth;
+    const float bottom = top + panelHeight;
+
+    const D2D1_ROUNDED_RECT panel = D2D1::RoundedRect(
+        D2D1::RectF(left, top, right, bottom),
+        kCornerRadius * scale, kCornerRadius * scale);
+    target->FillRoundedRectangle(panel, brushes.panel);
+    target->DrawRoundedRectangle(panel, brushes.border, 1.0f * scale);
+
+    float y = top + padding;
+
+    ID2D1Brush* statusBrush = brushes.text;
+    if (!snapshot.steamReady)
+        statusBrush = brushes.relay;
+    else if (snapshot.players.empty())
+        statusBrush = brushes.muted;
+    else
+        statusBrush = brushes.accent;
+
+    if (statusLayout_)
+    {
+        target->DrawTextLayout(
+            D2D1::Point2F(left + padding, y), statusLayout_, statusBrush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    y += statusLine;
+
+    if (!snapshot.players.empty())
+    {
+        y += gap;
+
+        const float metaWidth = kMetaWidth * scale;
+        const float metaLeft = right - padding - metaWidth;
+        const float nameLeft = left + padding;
+
+        for (size_t i = 0; i < rowLayouts_.size(); ++i)
+        {
+            const RowLayout& row = rowLayouts_[i];
+
+            if (row.name)
+            {
+                target->DrawTextLayout(
+                    D2D1::Point2F(nameLeft, y), row.name, brushes.text,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+
+            if (row.meta)
+            {
+                target->DrawTextLayout(
+                    D2D1::Point2F(metaLeft, y), row.meta,
+                    row.relay ? brushes.relay : brushes.muted,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+
+            y += rowHeight;
+        }
+    }
+
+    const float footerY = bottom - padding - footerLine;
+    target->DrawLine(
+        D2D1::Point2F(left + padding, footerY - 4.0f * scale),
+        D2D1::Point2F(right - padding, footerY - 4.0f * scale),
+        brushes.border, 1.0f * scale);
+
+    if (footerLayout_)
+    {
+        target->DrawTextLayout(
+            D2D1::Point2F(left + padding, footerY), footerLayout_, brushes.muted,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+}
+
 void Overlay::Draw()
 {
-    const SessionSnapshot snapshot = GetSessionSnapshot();
+    const SessionSnapshotPtr snapshot = GetSessionSnapshot();
+    if (!snapshot)
+        return;
 
     const float scale = std::clamp(static_cast<float>(height_) / 1080.0f, 0.8f, 1.5f);
-    const float margin = 14.0f * scale;
-    const float padding = 10.0f * scale;
-    const float rowHeight = 18.0f * scale;
-    const float gap = 6.0f * scale;
-    const float statusSize = 13.0f * scale;
-    const float footerSize = 10.0f * scale;
 
     if (!statusFormat_ || std::fabs(fontScale_ - scale) > 0.001f)
     {
@@ -248,12 +587,21 @@ void Overlay::Draw()
             return;
     }
 
-    const float statusLine = statusSize * 1.35f;
-    const float footerLine = footerSize * 1.35f;
-    const float panelWidth = 320.0f * scale;
-    const float rowsHeight = rowHeight * static_cast<float>(snapshot.players.size());
+    if (!EnsureLayouts(snapshot, scale))
+        return;
+
+    const float margin = kMargin * scale;
+    const float padding = kPadding * scale;
+    const float rowHeight = kRowHeight * scale;
+    const float gap = kGap * scale;
+    const float statusSize = kStatusFontSize * scale;
+    const float footerSize = kFooterFontSize * scale;
+    const float statusLine = statusSize * kLineHeight;
+    const float footerLine = footerSize * kLineHeight;
+    const float panelWidth = kPanelWidth * scale;
+    const float rowsHeight = rowHeight * static_cast<float>(snapshot->players.size());
     const float panelHeight = padding * 2.0f + statusLine +
-                              (snapshot.players.empty() ? 0.0f : gap + rowsHeight) +
+                              (snapshot->players.empty() ? 0.0f : gap + rowsHeight) +
                               gap + footerLine;
 
     const Position position = CurrentPosition();
@@ -273,124 +621,29 @@ void Overlay::Draw()
     const float top = std::clamp(
         alignBottom ? static_cast<float>(height_) - panelHeight - margin : margin,
         margin, maxTop);
-    const float right = left + panelWidth;
-    const float bottom = top + panelHeight;
+
+    const bool panelCached =
+        EnsurePanelCache(snapshot, scale, panelWidth, panelHeight);
 
     renderTarget_->BeginDraw();
     renderTarget_->SetTransform(D2D1::Matrix3x2F::Identity());
 
-    const D2D1_ROUNDED_RECT panel = D2D1::RoundedRect(
-        D2D1::RectF(left, top, right, bottom), 7.0f * scale, 7.0f * scale);
-    renderTarget_->FillRoundedRectangle(panel, panelBrush_);
-    renderTarget_->DrawRoundedRectangle(panel, borderBrush_, 1.0f * scale);
-
-    float y = top + padding;
-
-    std::wstring status;
-    ID2D1Brush* statusBrush = textBrush_;
-    if (!snapshot.steamReady)
+    if (panelCached)
     {
-        status = L"Waiting for Steam...";
-        statusBrush = relayBrush_;
-    }
-    else if (snapshot.players.empty())
-    {
-        status = L"No players in session";
-        statusBrush = mutedBrush_;
+        renderTarget_->DrawBitmap(
+            panelBitmap_,
+            D2D1::RectF(left, top, left + panelWidth, top + panelHeight),
+            1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
     else
     {
-        status = L"Players in session: " +
-                 std::to_wstring(
-                     static_cast<unsigned long long>(snapshot.players.size()));
-        statusBrush = accentBrush_;
+        DrawPanelContent(renderTarget_, brushes_, *snapshot, scale,
+                         left, top, panelWidth, panelHeight);
     }
-
-    DrawSimpleText(status.c_str(), statusFormat_,
-                   D2D1::RectF(left + padding, y, right - padding, y + statusLine),
-                   statusBrush);
-    y += statusLine;
-
-    if (!snapshot.players.empty())
-    {
-        y += gap;
-
-        const float metaWidth = 155.0f * scale;
-        const float metaLeft = right - padding - metaWidth;
-        const float nameRight = metaLeft - 6.0f * scale;
-
-        for (const PlayerInfo& player : snapshot.players)
-        {
-            DrawTrimmedText(player.name, rowFormat_,
-                            D2D1::RectF(left + padding, y, nameRight, y + rowHeight),
-                            textBrush_);
-
-            std::wstring meta = std::to_wstring(
-                static_cast<unsigned long long>(player.steamId));
-            if (player.relay)
-                meta += L" [relay]";
-
-            DrawTrimmedText(meta, rowMetaFormat_,
-                            D2D1::RectF(metaLeft, y, right - padding, y + rowHeight),
-                            player.relay ? relayBrush_ : mutedBrush_);
-
-            y += rowHeight;
-        }
-    }
-
-    const float footerY = bottom - padding - footerLine;
-    renderTarget_->DrawLine(
-        D2D1::Point2F(left + padding, footerY - 4.0f * scale),
-        D2D1::Point2F(right - padding, footerY - 4.0f * scale),
-        borderBrush_, 1.0f * scale);
-
-    DrawSimpleText(L"F9 move   F10 toggle", footerFormat_,
-                   D2D1::RectF(left + padding, footerY, right - padding, bottom - padding),
-                   mutedBrush_);
 
     const HRESULT result = renderTarget_->EndDraw();
     if (result == D2DERR_RECREATE_TARGET)
         ReleaseDeviceResources();
     else if (FAILED(result))
         Log("Overlay EndDraw failed: 0x%08lX", static_cast<unsigned long>(result));
-}
-
-void Overlay::DrawSimpleText(const wchar_t* text, IDWriteTextFormat* format,
-                             const D2D1_RECT_F& rect, ID2D1Brush* brush)
-{
-    if (!text || !format || !brush || !renderTarget_)
-        return;
-
-    renderTarget_->DrawTextW(
-        text, static_cast<UINT32>(wcslen(text)), format, rect, brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP);
-}
-
-void Overlay::DrawTrimmedText(const std::wstring& text, IDWriteTextFormat* format,
-                              const D2D1_RECT_F& rect, ID2D1Brush* brush)
-{
-    if (text.empty() || !format || !brush || !dwriteFactory_ || !renderTarget_)
-        return;
-
-    IDWriteTextLayout* layout = nullptr;
-    HRESULT result = dwriteFactory_->CreateTextLayout(
-        text.c_str(), static_cast<UINT32>(text.size()), format,
-        rect.right - rect.left, rect.bottom - rect.top, &layout);
-    if (FAILED(result) || !layout)
-        return;
-
-    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-    DWRITE_TRIMMING trimming = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-    IDWriteInlineObject* ellipsis = nullptr;
-    if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(format, &ellipsis)))
-    {
-        layout->SetTrimming(&trimming, ellipsis);
-        ellipsis->Release();
-    }
-
-    renderTarget_->DrawTextLayout(
-        D2D1::Point2F(rect.left, rect.top), layout, brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    layout->Release();
 }

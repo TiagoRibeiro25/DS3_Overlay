@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -17,5 +18,7 @@ struct SessionSnapshot
     std::vector<PlayerInfo> players;
 };
 
+using SessionSnapshotPtr = std::shared_ptr<const SessionSnapshot>;
+
 void StartSteamMonitor();
-SessionSnapshot GetSessionSnapshot();
+SessionSnapshotPtr GetSessionSnapshot();

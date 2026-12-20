@@ -156,9 +156,10 @@ void RenderOverlay(IDXGISwapChain* swapChain)
     }
 
     DXGI_SWAP_CHAIN_DESC description = {};
+    const bool hasDescription = SUCCEEDED(swapChain->GetDesc(&description));
     HWND window = nullptr;
-    if (SUCCEEDED(swapChain->GetDesc(&description)) &&
-        description.OutputWindow && IsWindow(description.OutputWindow))
+    if (hasDescription && description.OutputWindow &&
+        IsWindow(description.OutputWindow))
     {
         window = description.OutputWindow;
     }
@@ -170,7 +171,8 @@ void RenderOverlay(IDXGISwapChain* swapChain)
         EnsureWindowSubclass(window);
 
     if (Overlay::Instance().IsVisible())
-        Overlay::Instance().OnPresent(swapChain);
+        Overlay::Instance().OnPresent(
+            swapChain, hasDescription ? &description : nullptr);
 }
 
 HRESULT WINAPI HookedPresent(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags)

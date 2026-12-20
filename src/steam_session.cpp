@@ -8,9 +8,11 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace
@@ -52,7 +54,7 @@ constexpr size_t kFriendsGetCoplayFriendSlot = 44;
 constexpr size_t kNetworkingGetP2PSessionStateSlot = 6;
 
 std::mutex g_snapshotMutex;
-SessionSnapshot g_snapshot;
+SessionSnapshotPtr g_snapshot;
 std::atomic<bool> g_monitorStarted = false;
 
 std::wstring Utf8ToWide(const char* text)
@@ -323,15 +325,40 @@ private:
     FlatGetP2PSessionStateFn flatGetP2PSessionState_ = nullptr;
 };
 
+bool SameSnapshot(const SessionSnapshot& left, const SessionSnapshot& right)
+{
+    if (left.steamReady != right.steamReady ||
+        left.players.size() != right.players.size())
+    {
+        return false;
+    }
+
+    for (size_t i = 0; i < left.players.size(); ++i)
+    {
+        const PlayerInfo& a = left.players[i];
+        const PlayerInfo& b = right.players[i];
+        if (a.steamId != b.steamId || a.relay != b.relay || a.name != b.name)
+            return false;
+    }
+
+    return true;
+}
+
 void PublishSnapshot(SessionSnapshot snapshot)
 {
+    auto next = std::make_shared<SessionSnapshot>(std::move(snapshot));
+
     std::lock_guard<std::mutex> lock(g_snapshotMutex);
-    g_snapshot = std::move(snapshot);
+    if (g_snapshot && SameSnapshot(*g_snapshot, *next))
+        return;
+
+    g_snapshot = std::move(next);
 }
 
 void MonitorLoop()
 {
     SteamApi api;
+    std::unordered_map<uint64_t, std::wstring> nameCache;
     std::string loggedResolveError;
     bool loggedWaiting = false;
     bool loggedMissingInterfaces = false;
@@ -402,16 +429,37 @@ void MonitorLoop()
                             PlayerInfo player;
                             player.steamId = steamId;
                             player.relay = state.usingRelay != 0;
-                            player.name = Utf8ToWide(api.PersonaName(friends, steamId));
-                            if (player.name.empty())
-                                player.name = L"Unknown";
+
+                            const auto cached = nameCache.find(steamId);
+                            if (cached != nameCache.end())
+                            {
+                                player.name = cached->second;
+                            }
+                            else
+                            {
+                                player.name = Utf8ToWide(
+                                    api.PersonaName(friends, steamId));
+                                if (player.name.empty())
+                                {
+                                    player.name = L"Unknown";
+                                }
+                                else
+                                {
+                                    if (nameCache.size() >= 1024)
+                                        nameCache.clear();
+                                    nameCache.emplace(steamId, player.name);
+                                }
+                            }
+
                             snapshot.players.push_back(std::move(player));
                         }
                     }
 
                     std::sort(snapshot.players.begin(), snapshot.players.end(),
                               [](const PlayerInfo& left, const PlayerInfo& right) {
-                                  return left.name < right.name;
+                                  if (left.name != right.name)
+                                      return left.name < right.name;
+                                  return left.steamId < right.steamId;
                               });
 
                     if (!loggedReady)
@@ -435,8 +483,7 @@ void MonitorLoop()
 
         PublishSnapshot(std::move(snapshot));
 
-        for (int i = 0; i < 10; ++i)
-            Sleep(100);
+        Sleep(1000);
     }
 }
 }
@@ -446,11 +493,22 @@ void StartSteamMonitor()
     if (g_monitorStarted.exchange(true))
         return;
 
+    {
+        std::lock_guard<std::mutex> lock(g_snapshotMutex);
+        if (!g_snapshot)
+            g_snapshot = std::make_shared<const SessionSnapshot>();
+    }
+
     std::thread(MonitorLoop).detach();
 }
 
-SessionSnapshot GetSessionSnapshot()
+SessionSnapshotPtr GetSessionSnapshot()
 {
     std::lock_guard<std::mutex> lock(g_snapshotMutex);
-    return g_snapshot;
+    if (g_snapshot)
+        return g_snapshot;
+
+    static const SessionSnapshotPtr kEmpty =
+        std::make_shared<const SessionSnapshot>();
+    return kEmpty;
 }
