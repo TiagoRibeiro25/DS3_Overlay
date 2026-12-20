@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -303,11 +304,26 @@ private:
 
 constexpr DWORD kPingIntervalMs = 1000;
 constexpr DWORD kPingTimeoutMs = 750;
+constexpr DWORD kTraceHopTimeoutMs = 200;
+constexpr DWORD kTraceProbeTimeoutMs = 400;
+constexpr DWORD kTraceRescanIntervalMs = 30000;
+constexpr int kTraceMaxTtl = 30;
+constexpr int kTraceSilentHopLimit = 4;
 
 uint32_t ByteSwap32(uint32_t value)
 {
     return ((value & 0x000000FFu) << 24) | ((value & 0x0000FF00u) << 8) |
            ((value & 0x00FF0000u) >> 8) | ((value & 0xFF000000u) >> 24);
+}
+
+// Steam's P2PSessionState_t::m_nRemoteIP stores 1.2.3.4 as 0x01020304 on
+// little-endian hosts. Format that value without going through winsock.
+void FormatSteamIpv4(uint32_t ip, char* buffer, size_t bufferSize)
+{
+    if (!buffer || bufferSize == 0)
+        return;
+    snprintf(buffer, bufferSize, "%u.%u.%u.%u", (ip >> 24) & 0xFFu,
+             (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu, ip & 0xFFu);
 }
 
 struct PingProbe
@@ -334,6 +350,120 @@ struct PingProbe
     }
 };
 
+struct EchoResult
+{
+    DWORD replyCount = 0;
+    DWORD status = 0;
+    DWORD error = 0;
+    DWORD roundTripMs = 0;
+    DWORD elapsedMs = 0;
+    bool replied = false;
+};
+
+EchoResult SendEchoOnce(HANDLE icmp, IPAddr destination, char* payload,
+                        WORD payloadSize, unsigned char* replyBuffer,
+                        DWORD replyBufferSize, int ttl, DWORD timeout)
+{
+    IP_OPTION_INFORMATION options = {};
+    options.Ttl = static_cast<UCHAR>(ttl);
+    IP_OPTION_INFORMATION* optionsPtr = ttl > 0 ? &options : nullptr;
+
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    SetLastError(0);
+    DWORD replies = IcmpSendEcho(icmp, destination, payload, payloadSize,
+                                 optionsPtr, replyBuffer, replyBufferSize,
+                                 timeout);
+    const DWORD error = GetLastError();
+    const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                               Clock::now() - started)
+                               .count();
+
+    EchoResult result;
+    result.replyCount = replies;
+    result.error = error;
+    result.elapsedMs = static_cast<DWORD>(
+        elapsedUs <= 0 ? 0 : (elapsedUs + 999) / 1000);
+
+    if (replies > 0 && replyBuffer)
+    {
+        const auto* reply =
+            reinterpret_cast<const ICMP_ECHO_REPLY*>(replyBuffer);
+        result.replied = true;
+        result.status = reply->Status;
+        result.roundTripMs = reply->RoundTripTime;
+    }
+    else
+    {
+        result.status = error;
+    }
+    return result;
+}
+
+bool IsTtlExpired(const EchoResult& result)
+{
+    return result.replied &&
+           (result.status == IP_TTL_EXPIRED_TRANSIT ||
+            result.status == IP_TTL_EXPIRED_REASSEM);
+}
+
+DWORD TraceRoundTripMs(const EchoResult& result)
+{
+    // Windows can leave RoundTripTime unset on TTL-expired replies.
+    return result.roundTripMs > 0 ? result.roundTripMs : result.elapsedMs;
+}
+
+struct TraceScanResult
+{
+    bool found = false;
+    int ttl = 0;
+    int rttMs = 0;
+    bool targetReplied = false;
+};
+
+TraceScanResult ScanTraceroute(PingProbe* probe, HANDLE icmp, IPAddr destination,
+                               char* payload, WORD payloadSize,
+                               unsigned char* replyBuffer, DWORD replyBufferSize)
+{
+    TraceScanResult best;
+    int silentHops = 0;
+
+    for (int ttl = 1; ttl <= kTraceMaxTtl; ++ttl)
+    {
+        if (probe->stop.load(std::memory_order_relaxed))
+            break;
+
+        const EchoResult result =
+            SendEchoOnce(icmp, destination, payload, payloadSize, replyBuffer,
+                         replyBufferSize, ttl, kTraceHopTimeoutMs);
+
+        if (IsTtlExpired(result))
+        {
+            best.found = true;
+            best.ttl = ttl;
+            best.rttMs = static_cast<int>(TraceRoundTripMs(result));
+            best.targetReplied = false;
+            silentHops = 0;
+            continue;
+        }
+
+        if (result.replied && result.status == IP_SUCCESS)
+        {
+            best.found = true;
+            best.ttl = ttl;
+            best.rttMs = static_cast<int>(result.roundTripMs);
+            best.targetReplied = true;
+            break;
+        }
+
+        ++silentHops;
+        if (best.found && silentHops >= kTraceSilentHopLimit)
+            break;
+    }
+
+    return best;
+}
+
 void RunPingProbe(PingProbe* probe)
 {
     HANDLE icmp = IcmpCreateFile();
@@ -345,32 +475,137 @@ void RunPingProbe(PingProbe* probe)
         return;
     }
 
+    char ipText[16] = {};
+    FormatSteamIpv4(probe->remoteIp, ipText, sizeof(ipText));
     const IPAddr destination = static_cast<IPAddr>(ByteSwap32(probe->remoteIp));
     char payload[32] = {};
+    for (size_t i = 0; i < sizeof(payload); ++i)
+        payload[i] = static_cast<char>(i);
+
     alignas(ICMP_ECHO_REPLY) unsigned char replyBuffer[
         sizeof(ICMP_ECHO_REPLY) + sizeof(payload) + 8] = {};
 
+    int cachedTraceTtl = 0;
+    ULONGLONG lastTraceScanAt = 0;
+    bool loggedDirectFailure = false;
+    int lastReportedKind = 0; // 1 direct, 2 trace, -1 no response
+    int lastReportedTtl = 0;
+
     while (!probe->stop.load(std::memory_order_relaxed))
     {
-        const DWORD started = GetTickCount();
-        const DWORD replies = IcmpSendEcho(
-            icmp, destination, payload, static_cast<WORD>(sizeof(payload)),
-            nullptr, replyBuffer, static_cast<DWORD>(sizeof(replyBuffer)),
-            kPingTimeoutMs);
-
+        const ULONGLONG cycleStarted = GetTickCount64();
         int ping = -1;
-        if (replies > 0)
+        int mode = -1;
+        int traceTtl = 0;
+        bool traceTargetReply = false;
+
+        const EchoResult direct =
+            SendEchoOnce(icmp, destination, payload,
+                         static_cast<WORD>(sizeof(payload)), replyBuffer,
+                         static_cast<DWORD>(sizeof(replyBuffer)), 0,
+                         kPingTimeoutMs);
+        if (direct.replied && direct.status == IP_SUCCESS)
         {
-            const auto* reply =
-                reinterpret_cast<const ICMP_ECHO_REPLY*>(replyBuffer);
-            if (reply->Status == IP_SUCCESS)
-                ping = static_cast<int>(reply->RoundTripTime);
+            ping = static_cast<int>(direct.roundTripMs);
+            mode = 1;
+            if (lastReportedKind != 1)
+            {
+                Log("Ping %s: direct ICMP echo %d ms", ipText, ping);
+                lastReportedKind = 1;
+                lastReportedTtl = 0;
+            }
         }
+        else
+        {
+            if (!loggedDirectFailure)
+            {
+                Log("ICMP echo to %s timed out or failed "
+                    "(replies=%lu status/error=%lu rtt=%lu elapsed=%lu ms); "
+                    "trying traceroute fallback",
+                    ipText, static_cast<unsigned long>(direct.replyCount),
+                    static_cast<unsigned long>(direct.status),
+                    static_cast<unsigned long>(direct.roundTripMs),
+                    static_cast<unsigned long>(direct.elapsedMs));
+                loggedDirectFailure = true;
+            }
+
+            if (cachedTraceTtl > 0)
+            {
+                const EchoResult hop = SendEchoOnce(
+                    icmp, destination, payload,
+                    static_cast<WORD>(sizeof(payload)), replyBuffer,
+                    static_cast<DWORD>(sizeof(replyBuffer)), cachedTraceTtl,
+                    kTraceProbeTimeoutMs);
+                if (IsTtlExpired(hop))
+                {
+                    ping = static_cast<int>(TraceRoundTripMs(hop));
+                    mode = 2;
+                    traceTtl = cachedTraceTtl;
+                }
+                else if (hop.replied && hop.status == IP_SUCCESS)
+                {
+                    ping = static_cast<int>(hop.roundTripMs);
+                    mode = 2;
+                    traceTtl = cachedTraceTtl;
+                    traceTargetReply = true;
+                }
+                else
+                {
+                    cachedTraceTtl = 0;
+                    lastTraceScanAt = 0;
+                }
+            }
+
+            if (mode < 0 && cachedTraceTtl == 0)
+            {
+                const ULONGLONG now = GetTickCount64();
+                if (lastTraceScanAt == 0 ||
+                    now - lastTraceScanAt >= kTraceRescanIntervalMs)
+                {
+                    lastTraceScanAt = now;
+                    const TraceScanResult scan = ScanTraceroute(
+                        probe, icmp, destination, payload,
+                        static_cast<WORD>(sizeof(payload)), replyBuffer,
+                        static_cast<DWORD>(sizeof(replyBuffer)));
+                    if (scan.found)
+                    {
+                        cachedTraceTtl = scan.ttl;
+                        ping = scan.rttMs;
+                        mode = 2;
+                        traceTtl = scan.ttl;
+                        traceTargetReply = scan.targetReplied;
+                    }
+                    else
+                    {
+                        if (lastReportedKind != -1)
+                        {
+                            Log("ICMP traceroute to %s found no responding hops",
+                                ipText);
+                        }
+                        lastReportedKind = -1;
+                        lastReportedTtl = 0;
+                    }
+                }
+            }
+        }
+
+        if (mode == 2 && (lastReportedKind != 2 ||
+                          lastReportedTtl != traceTtl))
+        {
+            Log("Ping %s: traceroute estimate %d ms via hop TTL %d%s",
+                ipText, ping, traceTtl,
+                traceTargetReply ? " (target)" : "");
+            lastReportedKind = 2;
+            lastReportedTtl = traceTtl;
+        }
+
         probe->pingMs.store(ping, std::memory_order_relaxed);
 
-        const DWORD elapsed = GetTickCount() - started;
+        const ULONGLONG elapsed = GetTickCount64() - cycleStarted;
         const DWORD waitMs =
-            elapsed < kPingIntervalMs ? kPingIntervalMs - elapsed : 100u;
+            elapsed < kPingIntervalMs
+                ? static_cast<DWORD>(kPingIntervalMs - elapsed)
+                : 100u;
         std::unique_lock<std::mutex> lock(probe->mutex);
         probe->wake.wait_for(lock, std::chrono::milliseconds(waitMs), [probe] {
             return probe->stop.load(std::memory_order_relaxed);
@@ -720,6 +955,7 @@ void MonitorLoop()
     SteamApi api;
     std::unordered_map<uint64_t, std::wstring> nameCache;
     std::unordered_map<uint64_t, std::unique_ptr<PingProbe>> pingProbes;
+    std::unordered_map<uint64_t, uint64_t> loggedEndpoints;
     std::string loggedResolveError;
     bool loggedWaiting = false;
     bool loggedMissingInterfaces = false;
@@ -793,6 +1029,30 @@ void MonitorLoop()
                             PlayerInfo player;
                             player.steamId = steamId;
                             player.relay = state.usingRelay != 0;
+
+                            char ipText[16] = {};
+                            FormatSteamIpv4(state.remoteIp, ipText, sizeof(ipText));
+                            const uint64_t endpointKey =
+                                (static_cast<uint64_t>(state.connectionActive != 0) << 49) |
+                                (static_cast<uint64_t>(state.connecting != 0) << 50) |
+                                (static_cast<uint64_t>(state.usingRelay) << 48) |
+                                (static_cast<uint64_t>(state.remotePort) << 32) |
+                                state.remoteIp;
+                            const auto loggedEndpoint = loggedEndpoints.find(steamId);
+                            if (loggedEndpoint == loggedEndpoints.end() ||
+                                loggedEndpoint->second != endpointKey)
+                            {
+                                Log("P2P peer %llu: endpoint=%s:%u rawIp=0x%08lX "
+                                    "relay=%u active=%u connecting=%u error=%u",
+                                    static_cast<unsigned long long>(steamId),
+                                    ipText, static_cast<unsigned>(state.remotePort),
+                                    static_cast<unsigned long>(state.remoteIp),
+                                    static_cast<unsigned>(state.usingRelay),
+                                    static_cast<unsigned>(state.connectionActive),
+                                    static_cast<unsigned>(state.connecting),
+                                    static_cast<unsigned>(state.sessionError));
+                                loggedEndpoints[steamId] = endpointKey;
+                            }
 
                             const auto character = characterNames.find(steamId);
                             if (character != characterNames.end())
@@ -893,6 +1153,24 @@ void MonitorLoop()
                 ++it;
             else
                 it = pingProbes.erase(it);
+        }
+
+        for (auto it = loggedEndpoints.begin(); it != loggedEndpoints.end();)
+        {
+            bool active = false;
+            for (const PlayerInfo& player : snapshot.players)
+            {
+                if (player.steamId == it->first)
+                {
+                    active = true;
+                    break;
+                }
+            }
+
+            if (active)
+                ++it;
+            else
+                it = loggedEndpoints.erase(it);
         }
 
         PublishSnapshot(std::move(snapshot));
