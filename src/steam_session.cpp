@@ -1,11 +1,17 @@
 #include "steam_session.h"
 
+#include <winsock2.h>
+
 #include "log.h"
 
 #include <windows.h>
+#include <iphlpapi.h>
+#include <icmpapi.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -30,6 +36,349 @@ struct P2PSessionState
     uint16_t remotePort;
 };
 static_assert(sizeof(P2PSessionState) == 20, "P2PSessionState_t layout changed");
+
+// Dark Souls III 1.15.2 global RVA fallbacks. The preferred path scans the
+// executable for the instructions that load these globals so minor game
+// updates do not silently break character name discovery.
+constexpr uintptr_t kWorldChrManFallback = 0x477FDB8;
+constexpr uintptr_t kSprjSessionManagerFallback = 0x4796270;
+
+const std::vector<int> kWorldChrManPattern = {
+    0x48, 0x8B, 0x1D, -1,   -1,   -1,   -1,   0x48, 0x8B, 0xF9, 0x48,
+    0x85, 0xDB, -1,   -1,   0x8B, 0x11, 0x85, 0xD2, -1,   -1,   0x8D,
+};
+
+const std::vector<int> kSprjSessionManagerPattern = {
+    0x48, 0x8B, 0x0D, -1,   -1,   -1,   -1,   0x41, 0x8B, 0xF9,
+    0x49, 0x8B, 0xF0, 0x8B, 0xEA, 0x48, 0x85, 0xC9, 0x75, 0x26,
+};
+
+bool IsUsablePointer(uintptr_t address)
+{
+    return address >= 0x10000u && address < 0x00007FFFFFFE0000ull;
+}
+
+bool ReadMemory(uintptr_t address, void* buffer, size_t size)
+{
+    if (!buffer || size == 0 || !IsUsablePointer(address))
+        return false;
+
+    SIZE_T bytesRead = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address),
+                           buffer, size, &bytesRead))
+    {
+        return false;
+    }
+
+    return bytesRead == size;
+}
+
+bool ReadPointer(uintptr_t address, uintptr_t& value)
+{
+    return ReadMemory(address, &value, sizeof(value));
+}
+
+template <typename T>
+bool ReadValue(uintptr_t address, T& value)
+{
+    return ReadMemory(address, &value, sizeof(value));
+}
+
+std::wstring ReadCharacterNameAt(uintptr_t address)
+{
+    wchar_t buffer[17] = {};
+    if (!ReadMemory(address, buffer, 16 * sizeof(wchar_t)))
+        return {};
+    buffer[16] = L'\0';
+    return std::wstring(buffer);
+}
+
+bool ResolveRipRelativeTarget(HMODULE module, const std::vector<int>& pattern,
+                              uintptr_t& target)
+{
+    if (!module || pattern.size() < 7)
+        return false;
+
+    const auto* base = reinterpret_cast<const uint8_t*>(module);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return false;
+
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return false;
+
+    const uintptr_t imageBase = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t imageEnd = imageBase + nt->OptionalHeader.SizeOfImage;
+    const IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
+
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+    {
+        const IMAGE_SECTION_HEADER& section = sections[i];
+        if (!(section.Characteristics & IMAGE_SCN_MEM_EXECUTE))
+            continue;
+
+        const uintptr_t sectionStart =
+            reinterpret_cast<uintptr_t>(base) + section.VirtualAddress;
+        if (sectionStart < imageBase || sectionStart >= imageEnd)
+            continue;
+
+        size_t sectionSize = section.SizeOfRawData;
+        if (sectionSize > imageEnd - sectionStart)
+            sectionSize = static_cast<size_t>(imageEnd - sectionStart);
+        if (sectionSize < pattern.size())
+            continue;
+
+        const auto* begin = reinterpret_cast<const uint8_t*>(sectionStart);
+        const size_t lastOffset = sectionSize - pattern.size();
+        for (size_t offset = 0; offset <= lastOffset; ++offset)
+        {
+            if (pattern[0] >= 0 &&
+                begin[offset] != static_cast<uint8_t>(pattern[0]))
+            {
+                continue;
+            }
+
+            bool matches = true;
+            for (size_t j = 1; j < pattern.size(); ++j)
+            {
+                if (pattern[j] >= 0 &&
+                    begin[offset + j] != static_cast<uint8_t>(pattern[j]))
+                {
+                    matches = false;
+                    break;
+                }
+            }
+            if (!matches)
+                continue;
+
+            int32_t displacement = 0;
+            std::memcpy(&displacement, begin + offset + 3, sizeof(displacement));
+            const uintptr_t instructionAddress =
+                sectionStart + static_cast<uintptr_t>(offset);
+            const uintptr_t resolved =
+                instructionAddress + 7 +
+                static_cast<uintptr_t>(static_cast<intptr_t>(displacement));
+            if (resolved >= imageBase && resolved < imageEnd)
+            {
+                target = resolved;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+uint64_t ReadTruePlayerSteamId(uintptr_t playerIns, uintptr_t sessionManager)
+{
+    if (!IsUsablePointer(sessionManager))
+        return 0;
+
+    uintptr_t networkObject = 0;
+    if (!ReadPointer(playerIns + 0x1FD0, networkObject) ||
+        !IsUsablePointer(networkObject))
+    {
+        return 0;
+    }
+
+    uint64_t playerNetHandle = 0;
+    if (!ReadValue(networkObject + 0x8, playerNetHandle) || playerNetHandle == 0)
+        return 0;
+
+    uintptr_t sessionObject = 0;
+    if (!ReadPointer(sessionManager + 0x18, sessionObject) ||
+        !IsUsablePointer(sessionObject))
+    {
+        return 0;
+    }
+
+    const uintptr_t connection = sessionObject + 0x68;
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+    if (!ReadPointer(connection, begin) || !ReadPointer(connection + 8, end) ||
+        !IsUsablePointer(begin) || end <= begin)
+    {
+        return 0;
+    }
+
+    for (size_t i = 0; i <= 100; ++i)
+    {
+        const uintptr_t entryAddress = begin + i * sizeof(uintptr_t);
+        if (entryAddress < begin || entryAddress >= end)
+            break;
+
+        uintptr_t entry = 0;
+        if (!ReadPointer(entryAddress, entry) || !IsUsablePointer(entry))
+            continue;
+
+        uint64_t currentHandle = 0;
+        if (!ReadValue(entry + 0x68, currentHandle) ||
+            currentHandle != playerNetHandle)
+        {
+            continue;
+        }
+
+        uint64_t steamId = 0;
+        if (!ReadValue(entry + 0xC8, steamId))
+            return 0;
+        return steamId;
+    }
+
+    return 0;
+}
+
+class GameMemoryReader
+{
+public:
+    void Resolve()
+    {
+        module_ = GetModuleHandleW(nullptr);
+        if (!module_)
+        {
+            Log("Could not get the game module for character name reading");
+            return;
+        }
+
+        const uintptr_t base = reinterpret_cast<uintptr_t>(module_);
+        if (!ResolveRipRelativeTarget(module_, kWorldChrManPattern,
+                                      worldChrManAddress_))
+        {
+            worldChrManAddress_ = base + kWorldChrManFallback;
+            Log("WorldChrMan signature not found; using fallback offset");
+        }
+
+        if (!ResolveRipRelativeTarget(module_, kSprjSessionManagerPattern,
+                                      sprjSessionManagerAddress_))
+        {
+            sprjSessionManagerAddress_ = base + kSprjSessionManagerFallback;
+            Log("SprjSessionManager signature not found; using fallback offset");
+        }
+    }
+
+    void ReadCharacterNames(
+        std::unordered_map<uint64_t, std::wstring>& characterNames) const
+    {
+        characterNames.clear();
+
+        uintptr_t worldChrMan = 0;
+        if (!ReadPointer(worldChrManAddress_, worldChrMan))
+            return;
+
+        uintptr_t entries = 0;
+        if (!ReadPointer(worldChrMan + 0x40, entries))
+            return;
+
+        uintptr_t sessionManager = 0;
+        ReadPointer(sprjSessionManagerAddress_, sessionManager);
+
+        for (uintptr_t slot = 1; slot <= 5; ++slot)
+        {
+            uintptr_t playerIns = 0;
+            if (!ReadPointer(entries + slot * 0x38, playerIns))
+                continue;
+
+            uintptr_t gameData = 0;
+            if (!ReadPointer(playerIns + 0x1FA0, gameData))
+                continue;
+
+            std::wstring name = ReadCharacterNameAt(gameData + 0x88);
+            if (name.empty())
+                continue;
+
+            const uint64_t steamId =
+                ReadTruePlayerSteamId(playerIns, sessionManager);
+            if (steamId == 0)
+                continue;
+
+            characterNames[steamId] = std::move(name);
+        }
+    }
+
+private:
+    HMODULE module_ = nullptr;
+    uintptr_t worldChrManAddress_ = 0;
+    uintptr_t sprjSessionManagerAddress_ = 0;
+};
+
+constexpr DWORD kPingIntervalMs = 1000;
+constexpr DWORD kPingTimeoutMs = 750;
+
+uint32_t ByteSwap32(uint32_t value)
+{
+    return ((value & 0x000000FFu) << 24) | ((value & 0x0000FF00u) << 8) |
+           ((value & 0x00FF0000u) >> 8) | ((value & 0xFF000000u) >> 24);
+}
+
+struct PingProbe
+{
+    uint32_t remoteIp = 0;
+    uint16_t remotePort = 0;
+    std::atomic<int> pingMs{-1};
+    std::atomic<bool> stop{false};
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::thread thread;
+
+    ~PingProbe()
+    {
+        Stop();
+    }
+
+    void Stop()
+    {
+        stop.store(true, std::memory_order_relaxed);
+        wake.notify_all();
+        if (thread.joinable())
+            thread.join();
+    }
+};
+
+void RunPingProbe(PingProbe* probe)
+{
+    HANDLE icmp = IcmpCreateFile();
+    if (icmp == INVALID_HANDLE_VALUE || !icmp)
+    {
+        static std::atomic<bool> loggedFailure{false};
+        if (!loggedFailure.exchange(true))
+            Log("ICMP ping is unavailable (%lu)", GetLastError());
+        return;
+    }
+
+    const IPAddr destination = static_cast<IPAddr>(ByteSwap32(probe->remoteIp));
+    char payload[32] = {};
+    alignas(ICMP_ECHO_REPLY) unsigned char replyBuffer[
+        sizeof(ICMP_ECHO_REPLY) + sizeof(payload) + 8] = {};
+
+    while (!probe->stop.load(std::memory_order_relaxed))
+    {
+        const DWORD started = GetTickCount();
+        const DWORD replies = IcmpSendEcho(
+            icmp, destination, payload, static_cast<WORD>(sizeof(payload)),
+            nullptr, replyBuffer, static_cast<DWORD>(sizeof(replyBuffer)),
+            kPingTimeoutMs);
+
+        int ping = -1;
+        if (replies > 0)
+        {
+            const auto* reply =
+                reinterpret_cast<const ICMP_ECHO_REPLY*>(replyBuffer);
+            if (reply->Status == IP_SUCCESS)
+                ping = static_cast<int>(reply->RoundTripTime);
+        }
+        probe->pingMs.store(ping, std::memory_order_relaxed);
+
+        const DWORD elapsed = GetTickCount() - started;
+        const DWORD waitMs =
+            elapsed < kPingIntervalMs ? kPingIntervalMs - elapsed : 100u;
+        std::unique_lock<std::mutex> lock(probe->mutex);
+        probe->wake.wait_for(lock, std::chrono::milliseconds(waitMs), [probe] {
+            return probe->stop.load(std::memory_order_relaxed);
+        });
+    }
+
+    IcmpCloseHandle(icmp);
+}
 
 using GetHSteamPipeFn = int32_t (*)();
 using InterfaceAccessorFn = void* (*)();
@@ -339,8 +688,12 @@ bool SameSnapshot(const SessionSnapshot& left, const SessionSnapshot& right)
     {
         const PlayerInfo& a = left.players[i];
         const PlayerInfo& b = right.players[i];
-        if (a.steamId != b.steamId || a.relay != b.relay || a.name != b.name)
+        if (a.steamId != b.steamId || a.relay != b.relay ||
+            a.name != b.name || a.characterName != b.characterName ||
+            a.pingMs != b.pingMs)
+        {
             return false;
+        }
     }
 
     return true;
@@ -361,8 +714,12 @@ void PublishSnapshot(SessionSnapshot snapshot)
 
 void MonitorLoop()
 {
+    GameMemoryReader gameMemory;
+    gameMemory.Resolve();
+
     SteamApi api;
     std::unordered_map<uint64_t, std::wstring> nameCache;
+    std::unordered_map<uint64_t, std::unique_ptr<PingProbe>> pingProbes;
     std::string loggedResolveError;
     bool loggedWaiting = false;
     bool loggedMissingInterfaces = false;
@@ -418,6 +775,9 @@ void MonitorLoop()
 
                         snapshot.players.reserve(static_cast<size_t>(count));
 
+                        std::unordered_map<uint64_t, std::wstring> characterNames;
+                        gameMemory.ReadCharacterNames(characterNames);
+
                         for (int i = 0; i < count; ++i)
                         {
                             const uint64_t steamId = api.CoplayFriend(friends, i);
@@ -433,6 +793,10 @@ void MonitorLoop()
                             PlayerInfo player;
                             player.steamId = steamId;
                             player.relay = state.usingRelay != 0;
+
+                            const auto character = characterNames.find(steamId);
+                            if (character != characterNames.end())
+                                player.characterName = character->second;
 
                             const auto cached = nameCache.find(steamId);
                             if (cached != nameCache.end())
@@ -453,6 +817,34 @@ void MonitorLoop()
                                         nameCache.clear();
                                     nameCache.emplace(steamId, player.name);
                                 }
+                            }
+
+                            if (state.remoteIp != 0)
+                            {
+                                auto probe = pingProbes.find(steamId);
+                                if (probe != pingProbes.end() &&
+                                    (probe->second->remoteIp != state.remoteIp ||
+                                     probe->second->remotePort != state.remotePort))
+                                {
+                                    pingProbes.erase(probe);
+                                    probe = pingProbes.end();
+                                }
+
+                                if (probe == pingProbes.end())
+                                {
+                                    auto created = std::make_unique<PingProbe>();
+                                    created->remoteIp = state.remoteIp;
+                                    created->remotePort = state.remotePort;
+                                    created->thread =
+                                        std::thread(&RunPingProbe, created.get());
+                                    probe = pingProbes
+                                                .emplace(steamId,
+                                                         std::move(created))
+                                                .first;
+                                }
+
+                                player.pingMs = probe->second->pingMs.load(
+                                    std::memory_order_relaxed);
                             }
 
                             snapshot.players.push_back(std::move(player));
@@ -483,6 +875,24 @@ void MonitorLoop()
                     }
                 }
             }
+        }
+
+        for (auto it = pingProbes.begin(); it != pingProbes.end();)
+        {
+            bool active = false;
+            for (const PlayerInfo& player : snapshot.players)
+            {
+                if (player.steamId == it->first)
+                {
+                    active = true;
+                    break;
+                }
+            }
+
+            if (active)
+                ++it;
+            else
+                it = pingProbes.erase(it);
         }
 
         PublishSnapshot(std::move(snapshot));

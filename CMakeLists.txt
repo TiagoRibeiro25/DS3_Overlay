@@ -46,4 +46,5 @@ target_link_libraries(dinput8 PRIVATE
     dwrite
     dxgi
     dxguid
+    iphlpapi
 )

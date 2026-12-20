@@ -13,7 +13,8 @@ namespace
 {
 constexpr float kMargin = 14.0f;
 constexpr float kPadding = 10.0f;
-constexpr float kRowHeight = 18.0f;
+constexpr float kRowHeight = 34.0f;
+constexpr float kRowLineHeight = 17.0f;
 constexpr float kGap = 6.0f;
 constexpr float kStatusFontSize = 13.0f;
 constexpr float kRowFontSize = 12.0f;
@@ -21,6 +22,7 @@ constexpr float kRowMetaFontSize = 11.0f;
 constexpr float kFooterFontSize = 10.0f;
 constexpr float kPanelWidth = 320.0f;
 constexpr float kMetaWidth = 155.0f;
+constexpr float kPingWidth = 52.0f;
 constexpr float kMetaGap = 6.0f;
 constexpr float kLineHeight = 1.35f;
 constexpr float kCornerRadius = 7.0f;
@@ -38,6 +40,13 @@ void SafeRelease(T*& pointer)
 D2D1_COLOR_F Color(float r, float g, float b, float a)
 {
     return D2D1::ColorF(r, g, b, a);
+}
+
+std::wstring FormatPing(int pingMs)
+{
+    if (pingMs < 0)
+        return L"--";
+    return std::to_wstring(pingMs) + L" ms";
 }
 }
 
@@ -152,6 +161,8 @@ bool Overlay::CreateTextFormats(float scale)
         !create(kRowFontSize * scale, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_LEADING, &rowFormat_) ||
         !create(kRowMetaFontSize * scale, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING, &rowSubFormat_) ||
+        !create(kRowMetaFontSize * scale, DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, &rowMetaFormat_) ||
         !create(kFooterFontSize * scale, DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_TEXT_ALIGNMENT_LEADING, &footerFormat_))
@@ -162,8 +173,9 @@ bool Overlay::CreateTextFormats(float scale)
     }
 
     if (FAILED(dwriteFactory_->CreateEllipsisTrimmingSign(rowFormat_, &rowEllipsis_)) ||
+        FAILED(dwriteFactory_->CreateEllipsisTrimmingSign(rowSubFormat_, &rowSubEllipsis_)) ||
         FAILED(dwriteFactory_->CreateEllipsisTrimmingSign(rowMetaFormat_, &rowMetaEllipsis_)) ||
-        !rowEllipsis_ || !rowMetaEllipsis_)
+        !rowEllipsis_ || !rowSubEllipsis_ || !rowMetaEllipsis_)
     {
         Log("Failed to create ellipsis trimming signs");
         ReleaseTextFormats();
@@ -178,9 +190,11 @@ void Overlay::ReleaseTextFormats()
 {
     ReleaseLayouts();
     SafeRelease(rowEllipsis_);
+    SafeRelease(rowSubEllipsis_);
     SafeRelease(rowMetaEllipsis_);
     SafeRelease(statusFormat_);
     SafeRelease(rowFormat_);
+    SafeRelease(rowSubFormat_);
     SafeRelease(rowMetaFormat_);
     SafeRelease(footerFormat_);
     fontScale_ = 0.0f;
@@ -328,6 +342,8 @@ void Overlay::ReleaseLayouts()
     for (RowLayout& row : rowLayouts_)
     {
         SafeRelease(row.name);
+        SafeRelease(row.character);
+        SafeRelease(row.ping);
         SafeRelease(row.meta);
     }
     rowLayouts_.clear();
@@ -338,7 +354,7 @@ void Overlay::ReleaseLayouts()
 bool Overlay::EnsureLayouts(const SessionSnapshotPtr& snapshot, float scale)
 {
     if (!snapshot || !dwriteFactory_ || !statusFormat_ || !rowFormat_ ||
-        !rowMetaFormat_ || !footerFormat_)
+        !rowSubFormat_ || !rowMetaFormat_ || !footerFormat_)
     {
         return false;
     }
@@ -354,12 +370,14 @@ bool Overlay::EnsureLayouts(const SessionSnapshotPtr& snapshot, float scale)
     ReleaseLayouts();
 
     const float padding = kPadding * scale;
-    const float rowHeight = kRowHeight * scale;
+    const float lineHeight = kRowLineHeight * scale;
     const float statusLine = kStatusFontSize * scale * kLineHeight;
     const float footerLine = kFooterFontSize * scale * kLineHeight;
     const float contentWidth = kPanelWidth * scale - 2.0f * padding;
     const float metaWidth = kMetaWidth * scale;
-    const float nameWidth = contentWidth - metaWidth - kMetaGap * scale;
+    const float pingWidth = kPingWidth * scale;
+    const float nameWidth = contentWidth - pingWidth - kMetaGap * scale;
+    const float characterWidth = contentWidth - metaWidth - kMetaGap * scale;
 
     std::wstring status;
     if (!snapshot->steamReady)
@@ -385,10 +403,29 @@ bool Overlay::EnsureLayouts(const SessionSnapshotPtr& snapshot, float scale)
     {
         RowLayout row;
         row.relay = player.relay;
+        row.pingMs = player.pingMs;
 
-        if (!CreateLayout(player.name, rowFormat_, nameWidth, rowHeight,
+        if (!CreateLayout(player.name, rowFormat_, nameWidth, lineHeight,
                           rowEllipsis_, &row.name))
         {
+            ReleaseLayouts();
+            return false;
+        }
+
+        if (!CreateLayout(FormatPing(player.pingMs), rowMetaFormat_, pingWidth,
+                          lineHeight, nullptr, &row.ping))
+        {
+            SafeRelease(row.name);
+            ReleaseLayouts();
+            return false;
+        }
+
+        if (!player.characterName.empty() &&
+            !CreateLayout(player.characterName, rowSubFormat_, characterWidth,
+                          lineHeight, rowSubEllipsis_, &row.character))
+        {
+            SafeRelease(row.name);
+            SafeRelease(row.ping);
             ReleaseLayouts();
             return false;
         }
@@ -398,10 +435,12 @@ bool Overlay::EnsureLayouts(const SessionSnapshotPtr& snapshot, float scale)
         if (player.relay)
             meta += L" [relay]";
 
-        if (!CreateLayout(meta, rowMetaFormat_, metaWidth, rowHeight,
+        if (!CreateLayout(meta, rowMetaFormat_, metaWidth, lineHeight,
                           rowMetaEllipsis_, &row.meta))
         {
             SafeRelease(row.name);
+            SafeRelease(row.character);
+            SafeRelease(row.ping);
             ReleaseLayouts();
             return false;
         }
@@ -498,6 +537,7 @@ void Overlay::DrawPanelContent(ID2D1RenderTarget* target,
 
     const float padding = kPadding * scale;
     const float rowHeight = kRowHeight * scale;
+    const float lineHeight = kRowLineHeight * scale;
     const float gap = kGap * scale;
     const float statusLine = kStatusFontSize * scale * kLineHeight;
     const float footerLine = kFooterFontSize * scale * kLineHeight;
@@ -534,11 +574,14 @@ void Overlay::DrawPanelContent(ID2D1RenderTarget* target,
 
         const float metaWidth = kMetaWidth * scale;
         const float metaLeft = right - padding - metaWidth;
+        const float pingWidth = kPingWidth * scale;
+        const float pingLeft = right - padding - pingWidth;
         const float nameLeft = left + padding;
 
         for (size_t i = 0; i < rowLayouts_.size(); ++i)
         {
             const RowLayout& row = rowLayouts_[i];
+            const float secondLineY = y + lineHeight;
 
             if (row.name)
             {
@@ -547,10 +590,35 @@ void Overlay::DrawPanelContent(ID2D1RenderTarget* target,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
 
+            if (row.ping)
+            {
+                ID2D1Brush* pingBrush = brushes.muted;
+                if (row.pingMs >= 0)
+                {
+                    if (row.pingMs <= 60)
+                        pingBrush = brushes.accent;
+                    else if (row.pingMs <= 140)
+                        pingBrush = brushes.text;
+                    else
+                        pingBrush = brushes.relay;
+                }
+
+                target->DrawTextLayout(
+                    D2D1::Point2F(pingLeft, y), row.ping, pingBrush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+
+            if (row.character)
+            {
+                target->DrawTextLayout(
+                    D2D1::Point2F(nameLeft, secondLineY), row.character,
+                    brushes.muted, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+
             if (row.meta)
             {
                 target->DrawTextLayout(
-                    D2D1::Point2F(metaLeft, y), row.meta,
+                    D2D1::Point2F(metaLeft, secondLineY), row.meta,
                     row.relay ? brushes.relay : brushes.muted,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }

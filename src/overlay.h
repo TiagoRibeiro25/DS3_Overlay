@@ -46,8 +46,11 @@ private:
     struct RowLayout
     {
         IDWriteTextLayout* name = nullptr;
+        IDWriteTextLayout* character = nullptr;
+        IDWriteTextLayout* ping = nullptr;
         IDWriteTextLayout* meta = nullptr;
         bool relay = false;
+        int pingMs = -1;
     };
 
     Overlay() = default;
@@ -98,10 +101,12 @@ private:
 
     IDWriteTextFormat* statusFormat_ = nullptr;
     IDWriteTextFormat* rowFormat_ = nullptr;
+    IDWriteTextFormat* rowSubFormat_ = nullptr;
     IDWriteTextFormat* rowMetaFormat_ = nullptr;
     IDWriteTextFormat* footerFormat_ = nullptr;
 
     IDWriteInlineObject* rowEllipsis_ = nullptr;
+    IDWriteInlineObject* rowSubEllipsis_ = nullptr;
     IDWriteInlineObject* rowMetaEllipsis_ = nullptr;
 
     IDWriteTextLayout* statusLayout_ = nullptr;

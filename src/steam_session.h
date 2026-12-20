@@ -9,6 +9,8 @@ struct PlayerInfo
 {
     uint64_t steamId = 0;
     std::wstring name;
+    std::wstring characterName;
+    int pingMs = -1;
     bool relay = false;
 };
 
