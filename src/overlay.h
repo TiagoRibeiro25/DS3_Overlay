@@ -108,6 +108,8 @@ private:
     IDWriteTextLayout* footerLayout_ = nullptr;
     std::vector<RowLayout> rowLayouts_;
     SessionSnapshotPtr layoutSnapshot_;
+    SessionSnapshotPtr snapshot_;
+    uint64_t snapshotVersion_ = 0;
     float layoutScale_ = 0.0f;
 
     UINT width_ = 0;

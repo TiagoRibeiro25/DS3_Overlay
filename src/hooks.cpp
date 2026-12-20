@@ -155,8 +155,12 @@ void RenderOverlay(IDXGISwapChain* swapChain)
         g_failedWindow = nullptr;
     }
 
+    const bool visible = Overlay::Instance().IsVisible();
     DXGI_SWAP_CHAIN_DESC description = {};
-    const bool hasDescription = SUCCEEDED(swapChain->GetDesc(&description));
+    bool hasDescription = false;
+    if (visible || !g_gameWindow)
+        hasDescription = SUCCEEDED(swapChain->GetDesc(&description));
+
     HWND window = nullptr;
     if (hasDescription && description.OutputWindow &&
         IsWindow(description.OutputWindow))
@@ -170,7 +174,7 @@ void RenderOverlay(IDXGISwapChain* swapChain)
     if (window)
         EnsureWindowSubclass(window);
 
-    if (Overlay::Instance().IsVisible())
+    if (visible)
         Overlay::Instance().OnPresent(
             swapChain, hasDescription ? &description : nullptr);
 }

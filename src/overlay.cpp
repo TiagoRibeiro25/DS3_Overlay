@@ -575,7 +575,8 @@ void Overlay::DrawPanelContent(ID2D1RenderTarget* target,
 
 void Overlay::Draw()
 {
-    const SessionSnapshotPtr snapshot = GetSessionSnapshot();
+    PollSessionSnapshot(snapshot_, snapshotVersion_);
+    const SessionSnapshotPtr& snapshot = snapshot_;
     if (!snapshot)
         return;
 
@@ -626,7 +627,6 @@ void Overlay::Draw()
         EnsurePanelCache(snapshot, scale, panelWidth, panelHeight);
 
     renderTarget_->BeginDraw();
-    renderTarget_->SetTransform(D2D1::Matrix3x2F::Identity());
 
     if (panelCached)
     {

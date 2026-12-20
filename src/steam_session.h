@@ -21,4 +21,4 @@ struct SessionSnapshot
 using SessionSnapshotPtr = std::shared_ptr<const SessionSnapshot>;
 
 void StartSteamMonitor();
-SessionSnapshotPtr GetSessionSnapshot();
+void PollSessionSnapshot(SessionSnapshotPtr& snapshot, uint64_t& version);

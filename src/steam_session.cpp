@@ -55,6 +55,8 @@ constexpr size_t kNetworkingGetP2PSessionStateSlot = 6;
 
 std::mutex g_snapshotMutex;
 SessionSnapshotPtr g_snapshot;
+uint64_t g_snapshotGeneration = 0;
+std::atomic<uint64_t> g_publishedGeneration{0};
 std::atomic<bool> g_monitorStarted = false;
 
 std::wstring Utf8ToWide(const char* text)
@@ -353,6 +355,8 @@ void PublishSnapshot(SessionSnapshot snapshot)
         return;
 
     g_snapshot = std::move(next);
+    ++g_snapshotGeneration;
+    g_publishedGeneration.store(g_snapshotGeneration, std::memory_order_release);
 }
 
 void MonitorLoop()
@@ -496,19 +500,33 @@ void StartSteamMonitor()
     {
         std::lock_guard<std::mutex> lock(g_snapshotMutex);
         if (!g_snapshot)
+        {
             g_snapshot = std::make_shared<const SessionSnapshot>();
+            ++g_snapshotGeneration;
+            g_publishedGeneration.store(
+                g_snapshotGeneration, std::memory_order_release);
+        }
     }
 
     std::thread(MonitorLoop).detach();
 }
 
-SessionSnapshotPtr GetSessionSnapshot()
+void PollSessionSnapshot(SessionSnapshotPtr& snapshot, uint64_t& version)
 {
-    std::lock_guard<std::mutex> lock(g_snapshotMutex);
-    if (g_snapshot)
-        return g_snapshot;
+    const uint64_t published = g_publishedGeneration.load(std::memory_order_acquire);
+    if (snapshot && published == version)
+        return;
 
-    static const SessionSnapshotPtr kEmpty =
-        std::make_shared<const SessionSnapshot>();
-    return kEmpty;
+    std::lock_guard<std::mutex> lock(g_snapshotMutex);
+    version = g_snapshotGeneration;
+    if (g_snapshot)
+    {
+        snapshot = g_snapshot;
+    }
+    else if (!snapshot)
+    {
+        static const SessionSnapshotPtr kEmpty =
+            std::make_shared<const SessionSnapshot>();
+        snapshot = kEmpty;
+    }
 }
